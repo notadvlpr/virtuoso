@@ -1,0 +1,982 @@
+graph Virtuoso [[main]]
+{
+    input event std::midi::Message midiIn;
+    output stream float<2> out;
+
+    // 1. Voice & Preset Engine (4 Families x 5 Footages = 20 Presets)
+    input event int presetSelector   [[ name: "Preset Selector", min: 0, max: 19, init: 0, step: 1 ]];
+    input event int unisonMode       [[ name: "Unison Mode", min: 0, max: 1, init: 0, step: 1 ]];
+    input event int oversampling     [[ name: "Oversampling", min: 0, max: 2, init: 2, step: 1 ]];
+
+    // 2. Global Kuzmin SVF Filter (KR140UD1208)
+    input event float filterCutoff   [[ name: "Filter Cutoff", min: 60.0, max: 12000.0, init: 2800.0, unit: "Hz" ]];
+    input event float filterRes      [[ name: "Filter Resonance", min: 0.0, max: 0.96, init: 0.35 ]];
+    input event int filterSlope      [[ name: "Filter Slope (12/24 dB)", min: 0, max: 1, init: 0, step: 1 ]];
+
+    // 3. Modulation & Arpeggio / Tremolo
+    input event float vibratoRate    [[ name: "Vibrato Rate", min: 0.2, max: 15.0, init: 5.2, unit: "Hz" ]];
+    input event float vibratoDepth   [[ name: "Vibrato Depth", min: 0.0, max: 100.0, init: 12.0, unit: "%" ]];
+    input event int arpMode          [[ name: "Arp / Tremolo Mode", min: 0, max: 4, init: 0, step: 1 ]];
+    input event float arpSpeed       [[ name: "Arp / Tremolo Speed", min: 0.5, max: 20.0, init: 6.0, unit: "Hz" ]];
+
+    // 4. 2-Axis Performance Joystick
+    input event float joyX           [[ name: "Joystick X (Pitch)", min: -100.0, max: 100.0, init: 0.0, unit: "%" ]];
+    input event float joyY           [[ name: "Joystick Y (Vibrato)", min: 0.0, max: 100.0, init: 0.0, unit: "%" ]];
+
+    // 5. Post-VCA Mono BBD Chorus (KA528BR2 + K157XP3 DNR) & Output
+    input event float chorusDepth    [[ name: "BBD Chorus Depth", min: 0.0, max: 100.0, init: 45.0, unit: "%" ]];
+    input event float masterVolume   [[ name: "Master Volume", min: -36.0, max: 6.0, init: -6.0, unit: "dB" ]];
+
+    // 6. Modded Manual Override Section
+    input event int manualOverride   [[ name: "Manual Override", min: 0, max: 1, init: 0, step: 1 ]];
+    input event int modSaw           [[ name: "Mod Sawtooth", min: 0, max: 1, init: 1, step: 1 ]];
+    input event int modSqr           [[ name: "Mod Square", min: 0, max: 1, init: 0, step: 1 ]];
+    input event int modPls           [[ name: "Mod Pulse 18%", min: 0, max: 1, init: 0, step: 1 ]];
+    input event int modOct           [[ name: "Mod Octave", min: -12, max: 12, init: 0, step: 12 ]];
+
+    // 7. Hardware Character Controls (Optional — tuned defaults work out of the box)
+    input event float dacGrit        [[ name: "DAC Step Grit (KR572PA1A)", min: 0.0, max: 100.0, init: 65.0, unit: "%" ]];
+    input event float svfDrive       [[ name: "SVF Op-Amp Drive (UD1208)", min: 0.0, max: 100.0, init: 25.0, unit: "%" ]];
+
+    node engine = MaestroEngine;
+
+    connection
+    {
+        midiIn -> engine.midiIn;
+        presetSelector -> engine.presetSelector;
+        unisonMode -> engine.unisonMode;
+        oversampling -> engine.oversampling;
+        filterCutoff -> engine.filterCutoff;
+        filterRes -> engine.filterRes;
+        filterSlope -> engine.filterSlope;
+        vibratoRate -> engine.vibratoRate;
+        vibratoDepth -> engine.vibratoDepth;
+        arpMode -> engine.arpMode;
+        arpSpeed -> engine.arpSpeed;
+        joyX -> engine.joyX;
+        joyY -> engine.joyY;
+        chorusDepth -> engine.chorusDepth;
+        masterVolume -> engine.masterVolume;
+        manualOverride -> engine.manualOverride;
+        modSaw -> engine.modSaw;
+        modSqr -> engine.modSqr;
+        modPls -> engine.modPls;
+        modOct -> engine.modOct;
+        dacGrit -> engine.dacGrit;
+        svfDrive -> engine.svfDrive;
+
+        engine.out -> out;
+    }
+}
+
+processor MaestroEngine
+{
+    input event std::midi::Message midiIn;
+    output stream float<2> out;
+
+    input event int presetSelector;
+    input event int unisonMode;
+    input event int oversampling;
+    input event float filterCutoff;
+    input event float filterRes;
+    input event int filterSlope;
+    input event float vibratoRate;
+    input event float vibratoDepth;
+    input event int arpMode;
+    input event float arpSpeed;
+    input event float joyX;
+    input event float joyY;
+    input event float chorusDepth;
+    input event float masterVolume;
+    input event int manualOverride;
+    input event int modSaw;
+    input event int modSqr;
+    input event int modPls;
+    input event int modOct;
+    input event float dacGrit;
+    input event float svfDrive;
+
+    struct PresetData
+    {
+        float saw, sqr, pls, oct;
+        float cutOff, fltEnv;
+        float atk, dec, sus, rel;
+        float fltAtk, fltDec, fltSus, fltRel;
+        float gritScale;
+    }
+
+    struct Voice
+    {
+        bool active;
+        int note;
+        float vel;
+        float phase;
+        float driftPhase;
+        float driftRate;
+        int envStage;
+        float envVal;
+        int age;
+        float calOffset;
+    }
+
+    struct BiquadCoeffs
+    {
+        float b0, b1, b2, a1, a2;
+    }
+
+    struct BiquadState
+    {
+        float z1, z2;
+    }
+
+    struct SvfState
+    {
+        float ic1eq, ic2eq;
+    }
+
+    // Maestro front-panel matrix: 4 Timbre Families x 5 Footages (32', 16', 8', 4', 2')
+    // K.T.2 (~200 ms swell), K.T.3 (~50 ms brass swell), K.T.1 (~10 ms percussive decay)
+    PresetData getPreset (int idx)
+    {
+        PresetData p;
+        int fam = idx / 5;
+        int ft  = idx % 5;
+
+        float octShift = (ft == 0) ? -24.0f
+                       : (ft == 1) ? -12.0f
+                       : (ft == 2) ?   0.0f
+                       : (ft == 3) ?  12.0f
+                                   :  24.0f;
+
+        p.oct = octShift;
+
+        if (fam == 0)
+        {
+            // Strings (Струнные) — K.T.2 soft swell
+            p.saw = 0.88f; p.sqr = 0.12f; p.pls = 0.38f;
+            p.cutOff = (ft >= 3) ? -200.0f : 350.0f;
+            p.fltEnv = 900.0f + float(ft) * 180.0f;
+            p.atk = 185.0f; p.dec = 280.0f; p.sus = 0.86f; p.rel = 320.0f;
+            p.fltAtk = 200.0f; p.fltDec = 320.0f; p.fltSus = 0.72f; p.fltRel = 280.0f;
+            p.gritScale = 0.90f;
+        }
+        else if (fam == 1)
+        {
+            // Brass (Медные) — K.T.3 bright swell
+            p.saw = 1.00f; p.sqr = 0.32f; p.pls = 0.15f;
+            p.cutOff = -550.0f + float(ft) * 180.0f;
+            p.fltEnv = 3200.0f + float(ft) * 350.0f;
+            p.atk = 48.0f; p.dec = 260.0f; p.sus = 0.76f; p.rel = 200.0f;
+            p.fltAtk = 52.0f; p.fltDec = 290.0f; p.fltSus = 0.58f; p.fltRel = 210.0f;
+            p.gritScale = 1.00f;
+        }
+        else if (fam == 2)
+        {
+            // Woodwind (Деревянные) — hollow square / 18% pulse focus
+            p.saw = (ft == 2) ? 0.10f : 0.28f;
+            p.sqr = (ft == 3 || ft == 4) ? 0.92f : 0.82f;
+            p.pls = (ft == 1 || ft == 2) ? 0.55f : 0.25f;
+            p.cutOff = -300.0f + float(ft) * 200.0f;
+            p.fltEnv = 1150.0f + float(ft) * 180.0f;
+            p.atk = 36.0f; p.dec = 190.0f; p.sus = 0.88f; p.rel = 170.0f;
+            p.fltAtk = 42.0f; p.fltDec = 220.0f; p.fltSus = 0.74f; p.fltRel = 180.0f;
+            p.gritScale = 0.75f;
+        }
+        else
+        {
+            // Keys (Клавишные) — K.T.1 percussive RC discharge (~10 ms attack, long decay)
+            p.saw = 0.65f; p.sqr = 0.35f; p.pls = (ft >= 2) ? 0.70f : 0.40f;
+            p.cutOff = 250.0f + float(ft) * 220.0f;
+            p.fltEnv = 3400.0f;
+            p.atk = 8.0f;
+            p.dec = (ft <= 1) ? 2600.0f : ((ft == 2) ? 1650.0f : 920.0f);
+            p.sus = (ft == 4) ? 0.08f : 0.0f;
+            p.rel = 420.0f;
+            p.fltAtk = 6.0f;
+            p.fltDec = (ft <= 1) ? 1100.0f : 650.0f;
+            p.fltSus = 0.12f;
+            p.fltRel = 350.0f;
+            p.gritScale = 1.00f;
+        }
+        return p;
+    }
+
+    // Voices & MIDI buffers
+    Voice[4] voices;
+    int voiceCounter = 0;
+
+    int[16] heldNotes;
+    float[16] heldVels;
+    int heldCount = 0;
+
+    int[4] arpPool;
+    int arpPoolLen = 0;
+
+    // Post-DAC Sallen-Key state (DA3.1 K157UD2: 7.5k / 1500pF / 1000pF -> 17326.6 Hz, Q=0.6124)
+    BiquadCoeffs dacCoeffs;
+    BiquadState dacState;
+
+    // 8th-order Butterworth decimation cascades (48 dB/oct @ 0.36 * sr)
+    BiquadCoeffs decC1, decC2, decC3, decC4;
+    BiquadState decS1, decS2, decS3, decS4;
+    BiquadState outDecS1, outDecS2, outDecS3, outDecS4;
+
+    // BBD Chorus (KA528BR2) + 4-pole 4733 Hz filters (27k / 3300pF / 470pF) + K157XP3 DNR
+    float[4096] bbdBuf;
+    int bbdWrite = 0;
+    float bbdLfoPh = 0.0f;
+    BiquadCoeffs bbdC1, bbdC2;
+    BiquadState bbdPre1, bbdPre2, bbdPost1, bbdPost2;
+    float chorusSwitchGain = 1.0f;
+
+    float dnrHpLp = 0.0f;
+    float dnrEnv = 0.0f;
+    float dnrLp = 0.0f;
+
+    // Causal Hermite upsampling history for output saturation stage
+    float[4] outHist;
+
+    // Cached oversampling config so biquad trig only runs on change
+    int cachedOsFactor = -1;
+
+    // Parameters
+    int pPreset = 0;
+    bool pUnison = false;
+    int pOversample = 2; // 0 = 1x, 1 = 2x, 2 = 4x (default 4x)
+    float pCutoff = 2800.0f;
+    float pRes = 0.35f;
+    bool pSlope24 = false; // default 12 dB/oct authentic Kuzmin SVF
+    float pVibRate = 5.2f;
+    float pVibDepth = 0.12f;
+    int pArpMode = 0;
+    float pArpSpeed = 6.0f;
+    float pJoyX = 0.0f;
+    float pJoyY = 0.0f;
+    float pChorusDepth = 0.45f;
+    float pMasterGain = 0.501187f;
+    bool pManualOvr = false;
+    float pModSaw = 1.0f;
+    float pModSqr = 0.0f;
+    float pModPls = 0.0f;
+    float pModOct = 0.0f;
+    float pDacGrit = 0.65f;
+    float pSvfDrive = 0.25f;
+
+    // Smoothed controls
+    float smoothCut = 2800.0f;
+    float smoothJoyX = 0.0f;
+    float smoothJoyY = 0.0f;
+
+    // Filter & Envelope State
+    int fltStage = 0;
+    float fltVal = 0.0f;
+    SvfState svf1, svf2;
+
+    float vibPhase = 0.0f;
+    float tremPhase = 0.0f;
+    float arpTimer = 0.0f;
+    int arpStep = 0;
+    int arpDir = 1;
+    int arpLastNote = -1;
+
+    float midiBend = 0.0f;
+    float midiMod = 0.0f;
+    float noiseLp = 0.0f;
+    int rngState = 123456789;
+
+    void init()
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            voices[i].active = false;
+            voices[i].note = 60;
+            voices[i].vel = 0.8f;
+            voices[i].phase = float(i) * 0.23f;
+            voices[i].driftPhase = float(i) * 1.57f;
+            voices[i].driftRate = 0.11f + float(i) * 0.043f;
+            voices[i].envStage = 0;
+            voices[i].envVal = 0.0f;
+            voices[i].age = 0;
+            voices[i].calOffset = (float(i) - 1.5f) * 0.0040f;
+            outHist[i] = 0.0f;
+        }
+    }
+
+    float msToCoeff (float ms, float sampleRate)
+    {
+        float m = max (0.5f, ms);
+        return 1.0f - exp (-1.0f / (m * 0.001f * sampleRate));
+    }
+
+    // Smooth Padé [3/2] tanh approximation clamped cleanly at +/- 3 (C1 continuous)
+    float opAmpSat (float x)
+    {
+        float xc = clamp (x, -3.0f, 3.0f);
+        float x2 = xc * xc;
+        return xc * (27.0f + x2) / (27.0f + 9.0f * x2);
+    }
+
+    // 4-sample cubic B-spline PolyBLEP residual
+    float polyBlep4 (float t, float dt)
+    {
+        if (dt <= 0.0f || dt >= 0.25f)
+            return 0.0f;
+
+        float twoDt = 2.0f * dt;
+        if (t < dt)
+        {
+            float u = t / dt;
+            float u2 = u * u;
+            return -2.0f * (0.5f - (2.0f / 3.0f) * u + (u2 * u) * (1.0f / 3.0f) - (u2 * u2) * 0.125f);
+        }
+        else if (t < twoDt)
+        {
+            float d = 2.0f - (t / dt);
+            float d2 = d * d;
+            return -2.0f * (d2 * d2) * (1.0f / 24.0f);
+        }
+        else if (t > (1.0f - dt))
+        {
+            float u = (1.0f - t) / dt;
+            float u2 = u * u;
+            return 2.0f * (0.5f - (2.0f / 3.0f) * u + (u2 * u) * (1.0f / 3.0f) - (u2 * u2) * 0.125f);
+        }
+        else if (t > (1.0f - twoDt))
+        {
+            float d = 2.0f - ((1.0f - t) / dt);
+            float d2 = d * d;
+            return 2.0f * (d2 * d2) * (1.0f / 24.0f);
+        }
+        return 0.0f;
+    }
+
+    // Exact anti-aliased 16-step KR572PA1A DAC sawtooth:
+    // staircase_N(t) = saw(t) - (1/N) * saw(N * t), smoothly rolled off before Nyquist
+    float steppedDacSaw (float ph, float dt, float grit)
+    {
+        float baseSaw = (2.0f * ph - 1.0f) - polyBlep4 (ph, dt);
+        if (grit <= 0.0001f)
+            return baseSaw;
+
+        const float steps = 16.0f;
+        float dtStep = dt * steps;
+        if (dtStep < 0.24f)
+        {
+            float fade = clamp ((0.24f - dtStep) / 0.12f, 0.0f, 1.0f);
+            fade = fade * fade * (3.0f - 2.0f * fade);
+            float phStep = ph * steps;
+            phStep -= floor (phStep);
+            float stepSaw = (2.0f * phStep - 1.0f) - polyBlep4 (phStep, dtStep);
+            return baseSaw - (grit * fade / steps) * stepSaw;
+        }
+        return baseSaw;
+    }
+
+    BiquadCoeffs makeLpCoeffs (float normFreq, float q)
+    {
+        BiquadCoeffs c;
+        float w0 = float(twoPi) * clamp (normFreq, 0.001f, 0.48f);
+        float cosW0 = cos (w0);
+        float alpha = sin (w0) / (2.0f * max (0.25f, q));
+        float invA0 = 1.0f / (1.0f + alpha);
+
+        c.b0 = ((1.0f - cosW0) * 0.5f) * invA0;
+        c.b1 = (1.0f - cosW0) * invA0;
+        c.b2 = c.b0;
+        c.a1 = (-2.0f * cosW0) * invA0;
+        c.a2 = (1.0f - alpha) * invA0;
+        return c;
+    }
+
+    float processBiquad (BiquadState& st, BiquadCoeffs c, float x)
+    {
+        float y = c.b0 * x + st.z1;
+        st.z1 = c.b1 * x - c.a1 * y + st.z2;
+        st.z2 = c.b2 * x - c.a2 * y;
+        return y;
+    }
+
+    void updateFilterBankCoeffs (int osFactor, float sr)
+    {
+        float osSr = sr * float(osFactor);
+
+        // Exact post-DAC Sallen-Key LPF (DA3.1 K157UD2: R=7.5k, C1=1500pF, C2=1000pF)
+        float dacNorm = min (17326.6f / osSr, 0.44f);
+        dacCoeffs = makeLpCoeffs (dacNorm, 0.6124f);
+
+        // 8th-order Butterworth decimation @ 0.36 * sr (48 dB/oct, zero ripple)
+        float decNorm = clamp (0.36f / float(osFactor), 0.01f, 0.46f);
+        decC1 = makeLpCoeffs (decNorm, 0.5097956f);
+        decC2 = makeLpCoeffs (decNorm, 0.6013449f);
+        decC3 = makeLpCoeffs (decNorm, 0.8999762f);
+        decC4 = makeLpCoeffs (decNorm, 2.5629154f);
+
+        // BBD pre/post 4-pole anti-aliasing filters (Stage 2 exact: 27k / 3300pF / 470pF -> 4733.2 Hz, Q=1.3249)
+        float bbdNorm = min (4733.2f / sr, 0.44f);
+        bbdC1 = makeLpCoeffs (bbdNorm, 0.541196f);
+        bbdC2 = makeLpCoeffs (bbdNorm, 1.3249f);
+    }
+
+    // ZDF/TPT 2-pole Kuzmin SVF (models KR140UD1208 programmable op-amp pair)
+    float processKuzminSvf (SvfState& st, float x, float a1, float a2, float a3, float satDrive)
+    {
+        float v3 = x - st.ic2eq;
+        float v1 = a1 * st.ic1eq + a2 * v3;
+        float v2 = st.ic2eq + a2 * st.ic1eq + a3 * v3;
+
+        if (satDrive > 0.01f)
+        {
+            float v1s = opAmpSat (v1 * satDrive) / satDrive;
+            float bpScale = satDrive * 0.45f;
+            float v2s = opAmpSat (v2 * bpScale) / bpScale;
+            st.ic1eq = 2.0f * v1s - st.ic1eq;
+            st.ic2eq = 2.0f * v2s - st.ic2eq;
+            return v2s;
+        }
+
+        st.ic1eq = 2.0f * v1 - st.ic1eq;
+        st.ic2eq = 2.0f * v2 - st.ic2eq;
+        return v2;
+    }
+
+    float hermiteInterp (float y0, float y1, float y2, float y3, float frac)
+    {
+        float c0 = y1;
+        float c1 = 0.5f * (y2 - y0);
+        float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * frac + c2) * frac + c1) * frac + c0;
+    }
+
+    float nextNoise()
+    {
+        rngState = rngState * 1664525 + 1013904223;
+        return float(rngState) / 2147483648.0f;
+    }
+
+    void triggerVoice (int vIdx, int note, float vel)
+    {
+        voiceCounter++;
+        voices[vIdx].active = true;
+        voices[vIdx].note = note;
+        voices[vIdx].vel = vel;
+        voices[vIdx].envStage = 1;
+        voices[vIdx].age = voiceCounter;
+    }
+
+    void noteOnVoices (int note, float vel)
+    {
+        fltStage = 1;
+        if (pUnison)
+        {
+            for (int i = 0; i < 4; ++i)
+                triggerVoice (i, note, vel);
+        }
+        else
+        {
+            int targetIdx = -1;
+            int oldestAge = 2147483647;
+            int oldestIdx = 0;
+            for (int i = 0; i < 4; ++i)
+            {
+                if (!voices[i].active && targetIdx == -1)
+                    targetIdx = i;
+                if (voices[i].age < oldestAge)
+                {
+                    oldestAge = voices[i].age;
+                    oldestIdx = i;
+                }
+            }
+            if (targetIdx == -1) targetIdx = oldestIdx;
+            triggerVoice (targetIdx, note, vel);
+        }
+    }
+
+    void noteOffVoices (int note)
+    {
+        if (pUnison)
+        {
+            if (voices[0].active && voices[0].note == note && voices[0].envStage != 4)
+            {
+                for (int i = 0; i < 4; ++i)
+                    voices[i].envStage = 4;
+                fltStage = 4;
+            }
+        }
+        else
+        {
+            bool anyActive = false;
+            for (int i = 0; i < 4; ++i)
+            {
+                if (voices[i].active && voices[i].note == note && voices[i].envStage != 4)
+                    voices[i].envStage = 4;
+                if (voices[i].active && voices[i].envStage != 4)
+                    anyActive = true;
+            }
+            if (!anyActive)
+                fltStage = 4;
+        }
+    }
+
+    void rebuildArpPool()
+    {
+        int cnt = min (4, heldCount);
+        for (int i = 0; i < cnt; ++i)
+            arpPool[i] = heldNotes[heldCount - cnt + i];
+
+        for (int i = 0; i < cnt; ++i)
+        {
+            for (int j = 0; j < cnt - 1; ++j)
+            {
+                if (arpPool[j] > arpPool[j + 1])
+                {
+                    int tmp = arpPool[j];
+                    arpPool[j] = arpPool[j + 1];
+                    arpPool[j + 1] = tmp;
+                }
+            }
+        }
+        arpPoolLen = cnt;
+    }
+
+    event presetSelector (int v) { pPreset = clamp (v, 0, 19); }
+    event unisonMode (int v)     { pUnison = (v != 0); }
+    event oversampling (int v)   { pOversample = clamp (v, 0, 2); }
+    event filterCutoff (float v) { pCutoff = v; }
+    event filterRes (float v)    { pRes = clamp (v, 0.0f, 0.96f); }
+    event filterSlope (int v)    { pSlope24 = (v != 0); }
+    event vibratoRate (float v)  { pVibRate = v; }
+    event vibratoDepth (float v) { pVibDepth = v * 0.01f; }
+    event arpMode (int v)        { pArpMode = clamp (v, 0, 4); }
+    event arpSpeed (float v)     { pArpSpeed = v; }
+    event joyX (float v)         { pJoyX = v * 0.01f; }
+    event joyY (float v)         { pJoyY = v * 0.01f; }
+    event chorusDepth (float v)  { pChorusDepth = clamp (v * 0.01f, 0.0f, 1.0f); }
+    event masterVolume (float v) { pMasterGain = pow (10.0f, v / 20.0f); }
+    event manualOverride (int v) { pManualOvr = (v != 0); }
+    event modSaw (int v)         { pModSaw = float(v); }
+    event modSqr (int v)         { pModSqr = float(v); }
+    event modPls (int v)         { pModPls = float(v); }
+    event modOct (int v)         { pModOct = float(v); }
+    event dacGrit (float v)      { pDacGrit = clamp (v * 0.01f, 0.0f, 1.0f); }
+    event svfDrive (float v)     { pSvfDrive = clamp (v * 0.01f, 0.0f, 1.0f); }
+
+    event midiIn (std::midi::Message m)
+    {
+        if (m.isNoteOn())
+        {
+            int note = m.getNoteNumber();
+            float vel = float(m.getVelocity()) / 127.0f;
+
+            if (heldCount < 16)
+            {
+                heldNotes[heldCount] = note;
+                heldVels[heldCount] = vel;
+                heldCount++;
+            }
+            rebuildArpPool();
+
+            if (pArpMode == 0 || pArpMode == 4)
+            {
+                noteOnVoices (note, vel);
+            }
+            else if (heldCount == 1)
+            {
+                arpStep = 0;
+                arpDir = 1;
+                arpTimer = 1.0f;
+            }
+        }
+        else if (m.isNoteOff())
+        {
+            int note = m.getNoteNumber();
+            int idx = -1;
+            for (int i = 0; i < heldCount; ++i)
+            {
+                if (heldNotes[i] == note && idx == -1)
+                    idx = i;
+            }
+            if (idx >= 0)
+            {
+                for (int i = idx; i < heldCount - 1; ++i)
+                {
+                    heldNotes[i] = heldNotes[i + 1];
+                    heldVels[i] = heldVels[i + 1];
+                }
+                heldCount--;
+            }
+            rebuildArpPool();
+
+            if (pArpMode == 0 || pArpMode == 4)
+            {
+                noteOffVoices (note);
+            }
+            else if (heldCount == 0)
+            {
+                for (int i = 0; i < 4; ++i)
+                    if (voices[i].active) voices[i].envStage = 4;
+                fltStage = 4;
+                arpLastNote = -1;
+            }
+        }
+        else if (m.isPitchWheel())
+        {
+            midiBend = m.getPitchWheelValue() / 8192.0f;
+        }
+        else if (m.isController())
+        {
+            int cc = m.getControllerNumber();
+            int val = m.getControllerValue();
+            if (cc == 1)
+                midiMod = float(val) / 127.0f;
+            else if (cc == 123)
+            {
+                heldCount = 0;
+                arpPoolLen = 0;
+                for (int i = 0; i < 4; ++i)
+                {
+                    voices[i].active = false;
+                    voices[i].envVal = 0.0f;
+                    voices[i].envStage = 0;
+                }
+                fltStage = 0;
+                fltVal = 0.0f;
+                arpLastNote = -1;
+            }
+        }
+    }
+
+    void main()
+    {
+        const float kTwoPi = float(twoPi);
+        const float kPi = float(pi);
+        const float pw = 0.18f;
+        const float pwDc = 2.0f * pw - 1.0f; // -0.64 DC bias removed (matches C29 AC coupling)
+
+        float sr = float(processor.frequency);
+        float maxOscFreq = min (5274.0f, sr * 0.40f);
+        float ctrlSmooth = msToCoeff (5.0f, sr);
+        float swSmooth = msToCoeff (12.0f, sr);
+
+        // K157XP3 DNR sidechain rates
+        float dnrHpCoeff = 1.0f - exp (-kTwoPi * 1800.0f / sr);
+        float dnrAtk = msToCoeff (8.0f, sr);
+        float dnrRel = msToCoeff (120.0f, sr);
+
+        loop
+        {
+            int osFactor = (pOversample == 2) ? 4 : ((pOversample == 1) ? 2 : 1);
+            float osSr = sr * float(osFactor);
+
+            if (osFactor != cachedOsFactor)
+            {
+                updateFilterBankCoeffs (osFactor, sr);
+                cachedOsFactor = osFactor;
+            }
+
+            PresetData pr = getPreset (pPreset);
+            float oscSaw = pManualOvr ? pModSaw : pr.saw;
+            float oscSqr = pManualOvr ? pModSqr : pr.sqr;
+            float oscPls = pManualOvr ? pModPls : pr.pls;
+            float oscOct = pManualOvr ? pModOct : pr.oct;
+            float oscNorm = 1.0f / max (1.0f, oscSaw + oscSqr + oscPls);
+            float activeGrit = pDacGrit * pr.gritScale;
+
+            float aAtk = msToCoeff (pr.atk, osSr);
+            float aDec = msToCoeff (pr.dec, osSr);
+            float aSus = pr.sus;
+            float aRel = msToCoeff (pr.rel, osSr);
+
+            float fAtk = msToCoeff (max (4.0f, pr.fltAtk), sr);
+            float fDec = msToCoeff (max (20.0f, pr.fltDec), sr);
+            float fSus = pr.fltSus;
+            float fRel = msToCoeff (max (20.0f, pr.fltRel), sr);
+
+            // Smooth fast-moving controls to prevent zipper noise
+            smoothCut  += ctrlSmooth * (pCutoff - smoothCut);
+            smoothJoyX += ctrlSmooth * (pJoyX - smoothJoyX);
+            smoothJoyY += ctrlSmooth * (pJoyY - smoothJoyY);
+
+            // 1. Arpeggiator / Tremolo
+            float tremMod = 1.0f;
+            if (pArpMode >= 1 && pArpMode <= 3)
+            {
+                if (arpPoolLen > 0)
+                {
+                    arpTimer += pArpSpeed / sr;
+                    if (arpTimer >= 1.0f)
+                    {
+                        arpTimer -= 1.0f;
+                        if (arpLastNote >= 0) noteOffVoices (arpLastNote);
+
+                        int curIdx = 0;
+                        if (arpPoolLen == 1)
+                        {
+                            curIdx = 0;
+                        }
+                        else if (pArpMode == 1)
+                        {
+                            arpStep = arpStep % arpPoolLen;
+                            curIdx = arpStep;
+                            arpStep = (arpStep + 1) % arpPoolLen;
+                        }
+                        else if (pArpMode == 2)
+                        {
+                            arpStep = arpStep % arpPoolLen;
+                            curIdx = (arpPoolLen - 1) - arpStep;
+                            arpStep = (arpStep + 1) % arpPoolLen;
+                        }
+                        else
+                        {
+                            if (arpStep >= arpPoolLen) { arpStep = arpPoolLen - 2; arpDir = -1; }
+                            if (arpStep < 0) { arpStep = 1; arpDir = 1; }
+                            curIdx = clamp (arpStep, 0, arpPoolLen - 1);
+                            arpStep += arpDir;
+                        }
+
+                        int arpNote = arpPool[curIdx];
+                        arpLastNote = arpNote;
+                        noteOnVoices (arpNote, 0.85f);
+                    }
+                }
+            }
+            else if (pArpMode == 4)
+            {
+                tremPhase += kTwoPi * pArpSpeed / sr;
+                if (tremPhase >= kTwoPi) tremPhase -= kTwoPi;
+                tremMod = 0.55f + 0.45f * sin (tremPhase);
+            }
+
+            // 2. Global Vibrato LFO (DA1.1/DA1.2 softened triangle) + Joystick
+            vibPhase += pVibRate / sr;
+            if (vibPhase >= 1.0f) vibPhase -= 1.0f;
+
+            float triVib = 4.0f * abs (vibPhase - 0.5f) - 1.0f;
+            float lfoVib = (triVib * 0.78f) + (sin (kTwoPi * vibPhase) * 0.22f);
+
+            float totalVibDepth = min (1.5f, pVibDepth + smoothJoyY * 0.85f + midiMod * 0.85f);
+            float vibSemis = lfoVib * (totalVibDepth * 0.75f);
+            float bendSemis = clamp (smoothJoyX + midiBend, -1.0f, 1.0f) * 2.0f;
+
+            // 3. Paraphonic Filter Envelope (RC curve) + Precomputed SVF Coeffs
+            if (fltStage == 1)
+            {
+                fltVal += fAtk * (1.05f - fltVal);
+                if (fltVal >= 1.0f) { fltVal = 1.0f; fltStage = 2; }
+            }
+            else if (fltStage == 2)
+            {
+                fltVal += fDec * (fSus - fltVal);
+            }
+            else if (fltStage == 3)
+            {
+                fltVal = fSus;
+            }
+            else if (fltStage == 4)
+            {
+                fltVal += fRel * (0.0f - fltVal);
+                if (fltVal < 0.0001f) { fltVal = 0.0f; fltStage = 0; }
+            }
+
+            float targetCut = smoothCut + (pr.cutOff * 0.35f) + (fltVal * pr.fltEnv);
+            targetCut = clamp (targetCut, 45.0f, sr * 0.42f);
+
+            float g = tan (kPi * targetCut / osSr);
+            float k = pSlope24 ? (2.0f - 1.72f * pRes) : (2.0f - 1.94f * pRes);
+            float svfA1 = 1.0f / (1.0f + g * (g + k));
+            float svfA2 = g * svfA1;
+            float svfA3 = g * svfA2;
+            float satDrive = pSvfDrive * 1.15f;
+
+            // 4 & 5. Oversampled 4-Voice Bank -> Post-DAC Sallen-Key -> Kuzmin SVF -> 8-Pole Decimator
+            float vcaOut = 0.0f;
+            float voiceHeadroom = pUnison ? 0.14f : 0.22f;
+
+            for (int os = 0; os < osFactor; ++os)
+            {
+                float voiceMix = 0.0f;
+                for (int i = 0; i < 4; ++i)
+                {
+                    if (os == 0)
+                    {
+                        voices[i].driftPhase += kTwoPi * voices[i].driftRate / sr;
+                        if (voices[i].driftPhase >= kTwoPi) voices[i].driftPhase -= kTwoPi;
+                    }
+                    float driftSemis = (voices[i].calOffset * 12.0f) + (0.032f * sin (voices[i].driftPhase));
+                    float unisonDetune = pUnison ? ((float(i) - 1.5f) * 0.075f) : 0.0f;
+
+                    float notePitch = float(voices[i].note) + oscOct + bendSemis + vibSemis + driftSemis + unisonDetune;
+                    float freq = 440.0f * pow (2.0f, (notePitch - 69.0f) / 12.0f);
+                    freq = clamp (freq, 43.6f, maxOscFreq);
+                    float dt = freq / osSr;
+
+                    float ph = voices[i].phase + dt;
+                    if (ph >= 1.0f) ph -= 1.0f;
+                    voices[i].phase = ph;
+
+                    if (voices[i].active)
+                    {
+                        int st = voices[i].envStage;
+                        float av = voices[i].envVal;
+                        if (st == 1)
+                        {
+                            av += aAtk * (1.05f - av);
+                            if (av >= 1.0f) { av = 1.0f; voices[i].envStage = 2; }
+                        }
+                        else if (st == 2)
+                        {
+                            av += aDec * (aSus - av);
+                        }
+                        else if (st == 3)
+                        {
+                            av = aSus;
+                        }
+                        else if (st == 4)
+                        {
+                            av += aRel * (0.0f - av);
+                            if (av < 0.0001f)
+                            {
+                                av = 0.0f;
+                                voices[i].active = false;
+                                voices[i].envStage = 0;
+                            }
+                        }
+                        voices[i].envVal = av;
+
+                        float saw = (oscSaw > 0.001f) ? steppedDacSaw (ph, dt, activeGrit) : 0.0f;
+
+                        float sqr = 0.0f;
+                        if (oscSqr > 0.001f)
+                        {
+                            float phHalf = ph + 0.5f;
+                            if (phHalf >= 1.0f) phHalf -= 1.0f;
+                            sqr = (ph < 0.5f ? 1.0f : -1.0f) + polyBlep4 (ph, dt) - polyBlep4 (phHalf, dt);
+                        }
+
+                        float pls = 0.0f;
+                        if (oscPls > 0.001f)
+                        {
+                            float phPw = ph - pw;
+                            if (phPw < 0.0f) phPw += 1.0f;
+                            pls = ((ph < pw ? 1.0f : -1.0f) + polyBlep4 (ph, dt) - polyBlep4 (phPw, dt)) - pwDc;
+                        }
+
+                        float oscOut = (saw * oscSaw + sqr * oscSqr + pls * oscPls) * oscNorm;
+                        voiceMix += oscOut * av * (0.55f + 0.45f * voices[i].vel);
+                    }
+                }
+
+                // Exact 17.3 kHz Sallen-Key post-DAC smoothing (DA3.1 K157UD2)
+                float preFlt = processBiquad (dacState, dacCoeffs, voiceMix * voiceHeadroom);
+
+                // Kuzmin Polivoks-style SVF (KR140UD1208)
+                float fltOut = processKuzminSvf (svf1, preFlt, svfA1, svfA2, svfA3, satDrive);
+                if (pSlope24)
+                    fltOut = processKuzminSvf (svf2, fltOut, svfA1, svfA2, svfA3, satDrive);
+
+                float osSample = fltOut * tremMod;
+
+                if (osFactor > 1)
+                {
+                    osSample = processBiquad (decS1, decC1, osSample);
+                    osSample = processBiquad (decS2, decC2, osSample);
+                    osSample = processBiquad (decS3, decC3, osSample);
+                    osSample = processBiquad (decS4, decC4, osSample);
+                }
+                vcaOut = osSample;
+            }
+
+            // 6. Post-VCA Mono BBD Chorus (KA528BR2 + 1 Hz LFO + CCW Off Switch + K157XP3 DNR)
+            float bbdPre = processBiquad (bbdPre1, bbdC1, vcaOut * 0.82f);
+            bbdPre = processBiquad (bbdPre2, bbdC2, bbdPre);
+            bbdBuf[bbdWrite & 4095] = bbdPre;
+
+            // Click-free hard bypass switch at CCW minimum ("Хор. выкл.")
+            float swTarget = (pChorusDepth >= 0.005f) ? 1.0f : 0.0f;
+            chorusSwitchGain += swSmooth * (swTarget - chorusSwitchGain);
+
+            float chorusOut = vcaOut;
+            if (chorusSwitchGain > 0.0005f)
+            {
+                // DD31 (KR1006VI1) + DD32 (K561TM2): T ≈ 1 s (~1.0 Hz)
+                bbdLfoPh += 1.0f / sr;
+                if (bbdLfoPh >= 1.0f) bbdLfoPh -= 1.0f;
+
+                float tri = 4.0f * abs (bbdLfoPh - 0.5f) - 1.0f;
+                float modWave = (tri * 0.72f) + (sin (kTwoPi * bbdLfoPh) * 0.28f);
+
+                // KA528BR2 delay swing around ~9.5 ms center (T ≈ 40 us clock mode)
+                float delMs = 9.5f + (4.4f * pChorusDepth * modWave);
+                float delSpls = clamp (delMs * 0.001f * sr, 2.0f, 4090.0f);
+
+                float rPos = float(bbdWrite) - delSpls;
+                int rI1 = int(floor (rPos));
+                float rFr = rPos - float(rI1);
+
+                float y0 = bbdBuf[(rI1 - 1) & 4095];
+                float y1 = bbdBuf[rI1 & 4095];
+                float y2 = bbdBuf[(rI1 + 1) & 4095];
+                float y3 = bbdBuf[(rI1 + 2) & 4095];
+
+                // Subtle BBD floor gets dynamically hushed by K157XP3 DNR during quiet tails
+                float bbdNoise = nextNoise() * 0.0009f;
+                float bbdRaw = hermiteInterp (y0, y1, y2, y3, rFr) + bbdNoise;
+
+                float bbdPost = processBiquad (bbdPost1, bbdC1, bbdRaw);
+                bbdPost = processBiquad (bbdPost2, bbdC2, bbdPost);
+
+                // K157XP3 dynamic noise-reduction sliding low-pass filter (~1.6 kHz -> 4.75 kHz)
+                dnrHpLp += dnrHpCoeff * (bbdPost - dnrHpLp);
+                float hfEnergy = abs (bbdPost - dnrHpLp);
+                float envCoeff = (hfEnergy > dnrEnv) ? dnrAtk : dnrRel;
+                dnrEnv += envCoeff * (hfEnergy - dnrEnv);
+
+                float dnrOpen = clamp (dnrEnv * 18.0f, 0.0f, 1.0f);
+                float dnrFc = 1600.0f + dnrOpen * 3150.0f;
+                float dnrCoeff = 1.0f - exp (-kTwoPi * min (dnrFc, sr * 0.44f) / sr);
+                dnrLp += dnrCoeff * (bbdPost - dnrLp);
+
+                float sqrtDepth = sqrt (pChorusDepth);
+                float wetMix = 0.54f * sqrtDepth;
+                float dryMix = 1.0f - (0.30f * sqrtDepth);
+                float blended = (vcaOut * dryMix) + ((dnrLp * 1.18f) * wetMix);
+
+                chorusOut = vcaOut + chorusSwitchGain * (blended - vcaOut);
+            }
+            bbdWrite = (bbdWrite + 1) & 4095;
+
+            // 7. Output Buffer (Causal Hermite Upsampling -> Soft Saturation -> 8-Pole Decimation)
+            float wNoise = nextNoise() * 0.00045f;
+            noiseLp += 0.25f * (wNoise - noiseLp);
+            float analogFloor = (wNoise * 0.35f + noiseLp * 0.65f);
+
+            outHist[0] = outHist[1];
+            outHist[1] = outHist[2];
+            outHist[2] = outHist[3];
+            outHist[3] = chorusOut;
+
+            float finalMono = 0.0f;
+            if (osFactor == 1)
+            {
+                finalMono = opAmpSat ((chorusOut + analogFloor) * pMasterGain * 1.05f);
+            }
+            else
+            {
+                for (int os = 0; os < osFactor; ++os)
+                {
+                    float t = float(os + 1) / float(osFactor);
+                    float upSig = hermiteInterp (outHist[0], outHist[1], outHist[2], outHist[3], t);
+                    float sat = opAmpSat ((upSig + analogFloor) * pMasterGain * 1.05f);
+                    sat = processBiquad (outDecS1, decC1, sat);
+                    sat = processBiquad (outDecS2, decC2, sat);
+                    sat = processBiquad (outDecS3, decC3, sat);
+                    sat = processBiquad (outDecS4, decC4, sat);
+                    finalMono = sat;
+                }
+            }
+
+            out <- float<2> (finalMono, finalMono);
+            advance();
+        }
+    }
+}
